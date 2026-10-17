@@ -1,0 +1,285 @@
+From 95b4b76c03cd48aaa710f9bc9b7d7610e3d1dba6 Mon Sep 17 00:00:00 2001
+From: Yuhei Okazaki <okazaki@fusic.co.jp>
+Date: Sat, 17 Oct 2026 07:32:17 +0900
+Subject: [PATCH] mruby-task: add an opt-in trace hook for context switches
+
+mrb_task_set_scheduler_hook() tells an embedder that the scheduler is
+about to pick a task, but not which task ran, for how long, or why it
+gave the CPU back. A tracer needs exactly that to rebuild a per-task
+timeline.
+
+Add mrb_task_set_trace_hook(mrb, fn, ud), called with the task and one
+of CREATE, SWITCH_IN, SWITCH_OUT (after the task's new status/reason is
+settled), STATE (suspend, resume, terminate, join/queue wakeups made by
+another context) and FREE.
+
+The hook and its two fields in mrb_task_state only exist when the build
+defines MRB_USE_TASK_TRACE; without it every hook point compiles to
+nothing.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01DKwgh6YS9qyRD9ARwgFGtm
+---
+ include/mruby.h                     |  4 +++
+ mrbgems/mruby-task/README.md        | 40 +++++++++++++++++++++++++++
+ mrbgems/mruby-task/include/task.h   | 43 +++++++++++++++++++++++++++++
+ mrbgems/mruby-task/src/task.c       | 29 +++++++++++++++++--
+ mrbgems/mruby-task/src/task_queue.c |  2 ++
+ 5 files changed, 115 insertions(+), 3 deletions(-)
+
+diff --git a/include/mruby.h b/include/mruby.h
+index 2085322c5..0e90165b0 100644
+--- a/include/mruby.h
++++ b/include/mruby.h
+@@ -373,6 +373,10 @@ typedef struct mrb_task_state {
+   mrb_bool exception_as_result;     /* Return unhandled task exceptions as values */
+   void (*scheduler_hook)(struct mrb_state *mrb, void *ud); /* Pre-scheduling servicing hook */
+   void *scheduler_hook_ud;            /* Opaque argument for scheduler_hook */
++#ifdef MRB_USE_TASK_TRACE
++  void (*trace_hook)(struct mrb_state *mrb, const struct mrb_task *t, int event, void *ud); /* Task trace hook */
++  void *trace_hook_ud;                /* Opaque argument for trace_hook */
++#endif
+ } mrb_task_state;
+ #endif
+ 
+diff --git a/mrbgems/mruby-task/README.md b/mrbgems/mruby-task/README.md
+index 380b14e5b..6f64973de 100644
+--- a/mrbgems/mruby-task/README.md
++++ b/mrbgems/mruby-task/README.md
+@@ -566,6 +566,46 @@ MRB_API void mrb_task_proc_set(mrb_state *mrb, mrb_value task,
+ 
+ These functions are designed for **picoruby-sandbox** to reuse task objects for multiple executions without reallocating memory. `mrb_task_init_context()` fully reinitializes the context, while `mrb_task_proc_set()` only updates the proc pointer.
+ 
++### Trace Hook API (`MRB_USE_TASK_TRACE`)
++
++```c
++enum mrb_task_trace_event {
++  MRB_TASK_TRACE_CREATE,      /* created and queued (READY) */
++  MRB_TASK_TRACE_SWITCH_IN,   /* the scheduler is about to run the task */
++  MRB_TASK_TRACE_SWITCH_OUT,  /* the task returned; t->status / t->reason say why */
++  MRB_TASK_TRACE_STATE,       /* another context changed the task's status */
++  MRB_TASK_TRACE_FREE,        /* the task is about to be freed */
++};
++
++typedef void (*mrb_task_trace_func)(mrb_state *mrb, const mrb_task *t,
++                                    int event, void *ud);
++
++MRB_API void mrb_task_set_trace_hook(mrb_state *mrb, mrb_task_trace_func fn,
++                                     void *ud);
++```
++
++Compiled in only when the build defines `MRB_USE_TASK_TRACE` (it adds two
++fields to `mrb_task_state`, so define it build-wide, e.g.
++`conf.defines << 'MRB_USE_TASK_TRACE'`). Without the define the hook points
++compile to nothing.
++
++The hook reports every context switch with the task involved, so a tracer
++can rebuild an exact per-task timeline. `SWITCH_OUT` is reported after the
++scheduler has settled the task's new status: `READY` (timeslice expired or
++`Task.pass`), `WAITING` with `t->reason` `SLEEP` / `JOIN` / `QUEUE`,
++`SUSPENDED`, or `DORMANT` (finished). `STATE` covers changes made to a task
++from another context: suspend, resume, terminate, and wakeups by a finished
++join target or a `Task::Queue` push / close.
++
++All events are reported from the VM's own thread. Changes made by the tick
++interrupt (sleep and queue-timeout wakeups) are not reported as such; they
++show up as the `SWITCH_IN` they lead to. Tasks run by
++`mrb_execute_proc_synchronously()` are not reported.
++
++The hook may run with the scheduler IRQ excluded and from the GC (`FREE`),
++so it must be cheap and must not allocate, raise, or call into the VM. One
++hook per `mrb_state`; setting replaces, `fn == NULL` clears.
++
+ ### Example: Event Loop Integration (WASM)
+ 
+ ```c
+diff --git a/mrbgems/mruby-task/include/task.h b/mrbgems/mruby-task/include/task.h
+index 5bab9d717..792c482cd 100644
+--- a/mrbgems/mruby-task/include/task.h
++++ b/mrbgems/mruby-task/include/task.h
+@@ -131,6 +131,49 @@ MRB_API mrb_value mrb_task_run_once(mrb_state *mrb);
+  * Must be cheap, never sleep, never re-enter the scheduler. */
+ MRB_API void mrb_task_set_scheduler_hook(mrb_state *mrb, void (*fn)(mrb_state *mrb, void *ud), void *ud);
+ 
++#ifdef MRB_USE_TASK_TRACE
++/*
++ * Task trace hook (compiled in only with MRB_USE_TASK_TRACE)
++ *
++ * Reports scheduler activity per task so a tracer can rebuild an exact
++ * timeline of context switches. Every event is reported from the VM's
++ * own thread; state changes made by the tick interrupt (timeslice
++ * expiry, sleep / queue timeout wakeups) are not reported as such --
++ * they surface as the SWITCH_OUT / SWITCH_IN events they lead to.
++ *
++ * The hook may be called with the scheduler IRQ excluded and from GC
++ * (FREE). It must be cheap, must not allocate, raise, or call into the
++ * VM, and may only read the task (t->status, t->reason, t->priority,
++ * t->name). One hook per mrb_state -- setting replaces, fn == NULL
++ * clears, the caller owns ud.
++ */
++enum mrb_task_trace_event {
++  MRB_TASK_TRACE_CREATE     = 0, /* created and queued (READY) */
++  MRB_TASK_TRACE_SWITCH_IN  = 1, /* the scheduler is about to run the task */
++  MRB_TASK_TRACE_SWITCH_OUT = 2, /* the task returned to the scheduler;
++                                    t->status / t->reason tell why:
++                                    READY (preempted / Task.pass),
++                                    WAITING (sleep / join / queue),
++                                    SUSPENDED, DORMANT (finished) */
++  MRB_TASK_TRACE_STATE      = 3, /* another context changed the task's
++                                    status (suspend, resume, terminate,
++                                    wakeup by join / queue push) */
++  MRB_TASK_TRACE_FREE       = 4, /* the task is about to be freed */
++};
++
++typedef void (*mrb_task_trace_func)(mrb_state *mrb, const mrb_task *t, int event, void *ud);
++
++MRB_API void mrb_task_set_trace_hook(mrb_state *mrb, mrb_task_trace_func fn, void *ud);
++
++#define MRB_TASK_TRACE(mrb, t, ev) do { \
++  if ((mrb)->task.trace_hook) { \
++    (mrb)->task.trace_hook((mrb), (t), (ev), (mrb)->task.trace_hook_ud); \
++  } \
++} while (0)
++#else
++#define MRB_TASK_TRACE(mrb, t, ev) ((void)0)
++#endif
++
+ /*
+  * Task creation API
+  */
+diff --git a/mrbgems/mruby-task/src/task.c b/mrbgems/mruby-task/src/task.c
+index 41b89feec..710889b9e 100644
+--- a/mrbgems/mruby-task/src/task.c
++++ b/mrbgems/mruby-task/src/task.c
+@@ -63,6 +63,8 @@ mrb_task_free(mrb_state *mrb, void *ptr)
+ {
+   mrb_task *t = (mrb_task*)ptr;
+   if (t) {
++    MRB_TASK_TRACE(mrb, t, MRB_TASK_TRACE_FREE);
++
+     /* Unregister from GC protection (unless it's the main task during shutdown) */
+     if (t != mrb->task.main_task) {
+       mrb_gc_unregister(mrb, t->self);
+@@ -276,6 +278,7 @@ task_cleanup_if_stopped(mrb_state *mrb, mrb_task *t)
+     if (t->status != MRB_TASK_STATUS_DORMANT) {
+       t->status = MRB_TASK_STATUS_DORMANT;
+       mrb_task_q_insert(mrb, t);
++      MRB_TASK_TRACE(mrb, t, MRB_TASK_TRACE_STATE);
+     }
+     mrb_task_excl_exit(mrb);
+     return TRUE;
+@@ -383,6 +386,7 @@ wake_up_join_waiters(mrb_state *mrb, mrb_task *completed_task)
+       curr->reason = MRB_TASK_REASON_NONE;
+       curr->wait.join = NULL;
+       mrb_task_q_insert(mrb, curr);
++      MRB_TASK_TRACE(mrb, curr, MRB_TASK_TRACE_STATE);
+       /* If a higher-priority waiter is resumed from task context,
+        * request a context switch after leaving the critical section. */
+       if (mrb->c != mrb->root_c && !switching_) {
+@@ -449,12 +453,14 @@ execute_task(mrb_state *mrb, mrb_task *t)
+     t->c.status = MRB_TASK_STOPPED;
+     mrb_task_q_insert(mrb, t);
+     mrb_task_excl_exit(mrb);
++    MRB_TASK_TRACE(mrb, t, MRB_TASK_TRACE_STATE);
+     return;
+   }
+ 
+   /* Set task as running */
+   t->timeslice = MRB_TIMESLICE_TICK_COUNT;
+   t->status = MRB_TASK_STATUS_RUNNING;
++  MRB_TASK_TRACE(mrb, t, MRB_TASK_TRACE_SWITCH_IN);
+ 
+   /* Switch to task context */
+   prev_c = mrb->c;
+@@ -520,13 +526,17 @@ execute_task(mrb_state *mrb, mrb_task *t)
+     t->status = MRB_TASK_STATUS_DORMANT;
+     mrb_task_q_insert(mrb, t);
+     mrb_task_excl_exit(mrb);
++    MRB_TASK_TRACE(mrb, t, MRB_TASK_TRACE_SWITCH_OUT);
+ 
+     /* Wake up tasks waiting on join */
+     wake_up_join_waiters(mrb, t);
+   }
+-  else if (t->status == MRB_TASK_STATUS_RUNNING) {
+-    /* Task yielded but still running - move to ready queue */
+-    t->status = MRB_TASK_STATUS_READY;
++  else {
++    if (t->status == MRB_TASK_STATUS_RUNNING) {
++      /* Task yielded but still running - move to ready queue */
++      t->status = MRB_TASK_STATUS_READY;
++    }
++    MRB_TASK_TRACE(mrb, t, MRB_TASK_TRACE_SWITCH_OUT);
+   }
+ }
+ 
+@@ -698,6 +708,15 @@ mrb_task_set_scheduler_hook(mrb_state *mrb, void (*fn)(mrb_state *mrb, void *ud)
+   mrb->task.scheduler_hook_ud = ud;
+ }
+ 
++#ifdef MRB_USE_TASK_TRACE
++MRB_API void
++mrb_task_set_trace_hook(mrb_state *mrb, mrb_task_trace_func fn, void *ud)
++{
++  mrb->task.trace_hook = fn;
++  mrb->task.trace_hook_ud = ud;
++}
++#endif
++
+ /* Single-step task execution for WASM event loop integration */
+ MRB_API mrb_value
+ mrb_task_run_once(mrb_state *mrb)
+@@ -950,6 +969,7 @@ task_create_common(mrb_state *mrb, const struct RProc *proc,
+   mrb_task_excl_enter(mrb);
+   mrb_task_q_insert(mrb, t);
+   mrb_task_excl_exit(mrb);
++  MRB_TASK_TRACE(mrb, t, MRB_TASK_TRACE_CREATE);
+ 
+   if (q_ready_ && q_ready_->status == MRB_TASK_STATUS_RUNNING) {
+     if (t->priority < q_ready_->priority) {
+@@ -1623,6 +1643,7 @@ suspend_task_internal(mrb_state *mrb, mrb_task *t)
+   mrb_bool need_switch = (t == q_ready_ || t->status == MRB_TASK_STATUS_RUNNING);
+ 
+   task_change_state(mrb, t, MRB_TASK_STATUS_SUSPENDED);
++  MRB_TASK_TRACE(mrb, t, MRB_TASK_TRACE_STATE);
+ 
+   if (need_switch) {
+     switching_ = TRUE;
+@@ -1656,6 +1677,7 @@ resume_task_internal(mrb_state *mrb, mrb_task *t)
+                           MRB_TASK_STATUS_READY : MRB_TASK_STATUS_WAITING;
+ 
+   task_change_state(mrb, t, target_status);
++  MRB_TASK_TRACE(mrb, t, MRB_TASK_TRACE_STATE);
+ 
+   /* Trigger context switch if resumed task has higher priority */
+   if (target_status == MRB_TASK_STATUS_READY && q_ready_ &&
+@@ -1718,6 +1740,7 @@ terminate_task_internal(mrb_state *mrb, mrb_task *t)
+   t->c.status = MRB_TASK_STOPPED;
+   mrb_task_q_insert(mrb, t);
+   mrb_task_excl_exit(mrb);
++  MRB_TASK_TRACE(mrb, t, MRB_TASK_TRACE_STATE);
+ 
+   wake_up_join_waiters(mrb, t);
+ 
+diff --git a/mrbgems/mruby-task/src/task_queue.c b/mrbgems/mruby-task/src/task_queue.c
+index 2748f44ab..798778362 100644
+--- a/mrbgems/mruby-task/src/task_queue.c
++++ b/mrbgems/mruby-task/src/task_queue.c
+@@ -43,6 +43,7 @@ queue_wake_one_waiter(mrb_state *mrb, mrb_task_queue *q)
+       curr->wait.queue.target = NULL;
+       curr->wait.queue.wakeup_tick = UINT32_MAX;
+       mrb_task_q_insert(mrb, curr);
++      MRB_TASK_TRACE(mrb, curr, MRB_TASK_TRACE_STATE);
+       switching_ = TRUE;
+       break;
+     }
+@@ -67,6 +68,7 @@ queue_wake_all_waiters(mrb_state *mrb, mrb_task_queue *q)
+       curr->wait.queue.target = NULL;
+       curr->wait.queue.wakeup_tick = UINT32_MAX;
+       mrb_task_q_insert(mrb, curr);
++      MRB_TASK_TRACE(mrb, curr, MRB_TASK_TRACE_STATE);
+       woke_any = TRUE;
+     }
+     curr = next;
+-- 
+2.53.0
+

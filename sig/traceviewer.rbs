@@ -1,0 +1,47 @@
+module TraceViewer
+  DEFAULT_FILENAME: String
+  DEFAULT_MAX_SIZE: Integer
+  CHUNK_SIZE: Integer
+  AUTO_OUTPUT: bool
+  RING_SIZE: Integer
+  MAX_TASKS: Integer
+
+  @path: String?
+  @active_path: String?
+  @size: Integer?
+  @max_size: Integer
+  @rotate: bool
+  @written: Integer
+  @file_dropped: Integer
+  @rotations: Integer
+  @flushing: bool
+  @last_error: StandardError?
+
+  def self.start: () -> true
+  def self.stop: () -> false
+  def self.enabled?: () -> bool
+  def self.flush: () -> Integer
+  def self.reset: () -> true
+  def self.path: () -> String?
+  def self.path=: (String? new_path) -> String?
+  def self.max_size: () -> Integer
+  def self.max_size=: (Integer bytes) -> Integer
+  def self.rotate: () -> bool
+  def self.rotate=: (bool) -> bool
+  def self.flush_interval_ms: () -> Integer
+  def self.flush_interval_ms=: (Integer ms) -> Integer
+  def self.flush_priority: () -> Integer
+  def self.flush_priority=: (Integer priority) -> Integer
+  def self.stats: () -> Hash[Symbol, Integer | String | nil]
+  def self.last_error: () -> StandardError?
+
+  def self.__flusher_body: () -> nil
+  def self.__setup: () { () -> void } -> nil
+  def self.__output=: (bool) -> bool
+  def self.__begin_flush: () -> Integer
+  def self.__header: (?bool continuation) -> String
+  def self.__read: (Integer max_bytes) -> String
+  def self.__consume: (Integer bytes) -> Integer
+  def self.__discard: () -> Integer
+  def self.__stats: () -> Hash[Symbol, Integer | String | nil]
+end
