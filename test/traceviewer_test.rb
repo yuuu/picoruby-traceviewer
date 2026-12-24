@@ -37,6 +37,24 @@ class TraceViewerTest < Picotest::Test
     list
   end
 
+  # The ids that NAME records give to a task name
+  def task_ids(data, name)
+    ids = []
+    pos = u16(data, 6)
+    while pos + 8 <= data.bytesize
+      type = data.getbyte(pos + 6)
+      len = data.getbyte(pos + 7) & 0x3F
+      if type == 0x10
+        id = u16(data, pos + 4)
+        ids << id if data.byteslice(pos + 8, len) == name && !ids.include?(id)
+        pos += (len + 7) / 8 * 8
+      end
+      pos += 8 if type == 0x12
+      pos += 8
+    end
+    ids
+  end
+
   def run_some_tasks
     a = Task.new(name: "tv-a") { 3.times { Task.pass } }
     b = Task.new(name: "tv-b") { sleep 0.01 }
@@ -88,6 +106,43 @@ class TraceViewerTest < Picotest::Test
     assert_equal before, TraceViewer.stats[:recorded]
     TraceViewer.start
     assert TraceViewer.enabled?
+  end
+
+  def test_ring_is_freed_after_stop_and_flush
+    assert_equal TraceViewer::RING_SIZE, TraceViewer.stats[:ring_allocated]
+    run_some_tasks
+    TraceViewer.stop
+    assert_equal TraceViewer::RING_SIZE, TraceViewer.stats[:ring_allocated]
+    TraceViewer.flush
+    assert_equal 0, TraceViewer.stats[:ring_allocated]
+    assert_equal [0x13, 0, 2], records(read_trace).last # the stop marker
+    assert_equal 0, TraceViewer.flush
+    assert_equal 0, TraceViewer.stats[:buffered]
+  end
+
+  def test_recording_goes_on_after_the_ring_was_freed
+    keep = Task.new(name: "tv-keep") { 10.times { sleep 0.01 } }
+    Task.pass
+    TraceViewer.stop
+    TraceViewer.flush
+    ids = task_ids(read_trace, "tv-keep")
+    assert_equal 1, ids.size
+    TraceViewer.start
+    assert_equal TraceViewer::RING_SIZE, TraceViewer.stats[:ring_allocated]
+    size1 = read_trace.bytesize
+    keep.join
+    TraceViewer.flush
+    data = read_trace
+    assert size1 < data.bytesize
+    rest = records(data.byteslice(0, 32) + data.byteslice(size1, data.bytesize - size1))
+    assert rest.any? { |r| r[0] == 0x02 && r[1] == ids[0] } # the same id
+  end
+
+  def test_reset_after_stop_frees_the_ring
+    run_some_tasks
+    TraceViewer.stop
+    TraceViewer.reset
+    assert_equal 0, TraceViewer.stats[:ring_allocated]
   end
 
   def test_flush_appends

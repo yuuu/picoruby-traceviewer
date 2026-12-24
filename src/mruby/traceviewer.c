@@ -15,6 +15,10 @@
  * All state below is touched from the VM thread only: the trace hook
  * runs in the scheduler (never in the tick interrupt), and so do the
  * service and the Ruby methods. No locking is needed.
+ *
+ * The ring buffer comes from the C heap, not from the VM heap: it is
+ * allocated when recording starts, and freed once recording has stopped and
+ * its last event has been taken out.
  */
 
 #include <mruby.h>
@@ -24,6 +28,7 @@
 #include <mruby/proc.h>
 #include <mruby/string.h>
 #include <mruby/variable.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "task.h"
@@ -83,11 +88,36 @@ typedef struct {
   const mrb_task *flusher;
   mrb_value flusher_obj;
   mrb_value flush_proc;
-  tv_task_slot tasks[TRACEVIEWER_MAX_TASKS];
-  uint8_t ring[TRACEVIEWER_RING_SIZE];
+  tv_task_slot *tasks;       /* TRACEVIEWER_MAX_TASKS slots, or NULL until the first
+                                start. Kept over a stop: tasks keep their ids */
+  uint8_t *ring;             /* TRACEVIEWER_RING_SIZE bytes, or NULL */
 } tv_state;
 
 static tv_state tv_;
+
+/* ---- buffers ---- */
+
+static mrb_bool
+tv_alloc_buffers(void)
+{
+  if (tv_.tasks == NULL) {
+    tv_.tasks = (tv_task_slot *)calloc(TRACEVIEWER_MAX_TASKS, sizeof(tv_task_slot));
+  }
+  if (tv_.ring == NULL) {
+    tv_.ring = (uint8_t *)malloc(TRACEVIEWER_RING_SIZE);
+  }
+  return tv_.tasks != NULL && tv_.ring != NULL;
+}
+
+/* Free the ring if nothing records into it and nothing is left in it. The
+   count of events lost (dropped_pending) stays: the next start reports it. */
+static void
+tv_release_ring(void)
+{
+  if (tv_.enabled || 0 < tv_.used) return;
+  free(tv_.ring);
+  tv_.ring = NULL;
+}
 
 /* ---- record packing ---- */
 
@@ -191,6 +221,7 @@ tv_find(const mrb_task *t)
 {
   int i = 0;
 
+  if (tv_.tasks == NULL) return NULL;
   while (i < TRACEVIEWER_MAX_TASKS) {
     if (tv_.tasks[i].task == t) return &tv_.tasks[i];
     i++;
@@ -399,6 +430,10 @@ static mrb_value
 tv_m_start(mrb_state *mrb, mrb_value self)
 {
   if (!tv_.enabled) {
+    if (!tv_alloc_buffers()) {
+      tv_release_ring();
+      mrb_raise(mrb, E_RUNTIME_ERROR, "no memory for the trace buffer");
+    }
     tv_.enabled = TRUE;
     tv_emit(traceviewer_hal_now_us(), TV_ID_NONE, TV_REC_MARK, TV_MARK_START, NULL, 0);
   }
@@ -496,7 +531,7 @@ tv_m_begin_flush(mrb_state *mrb, mrb_value self)
 {
   tv_.pending_user = 0;
   tv_.flushes++;
-  if (tv_.enabled || tv_.dropped_pending) {
+  if (tv_.ring && (tv_.enabled || tv_.dropped_pending)) {
     tv_emit(traceviewer_hal_now_us(), TV_ID_NONE, TV_REC_MARK, TV_MARK_FLUSH, NULL, 0);
   }
   return mrb_int_value(mrb, (mrb_int)tv_.used * TV_RECORD_SIZE);
@@ -543,7 +578,7 @@ tv_m_header(mrb_state *mrb, mrb_value self)
      NAME records carry the header's time; readers do not use it to
      extend timestamps, since the buffered records that follow are older. */
   i = 0;
-  while (i < TRACEVIEWER_MAX_TASKS) {
+  while (tv_.tasks && i < TRACEVIEWER_MAX_TASKS) {
     const tv_task_slot *s = &tv_.tasks[i];
     if (s->task && s->name_obj != TV_NAME_UNREPORTED) {
       uint32_t size = tv_build_name(buf, (uint32_t)now, s);
@@ -576,7 +611,7 @@ tv_m_read(mrb_state *mrb, mrb_value self)
     pos = (pos + n) % TV_SLOTS;
   }
   str = mrb_str_new(mrb, NULL, (mrb_int)(slots * TV_RECORD_SIZE));
-  {
+  if (0 < slots) {
     uint8_t *dst = (uint8_t *)RSTRING_PTR(str);
     uint32_t first = TV_SLOTS - tv_.tail;
     if (slots < first) first = slots;
@@ -599,6 +634,7 @@ tv_m_consume(mrb_state *mrb, mrb_value self)
   if (tv_.used < slots) slots = tv_.used;
   tv_.tail = (tv_.tail + slots) % TV_SLOTS;
   tv_.used -= slots;
+  tv_release_ring();
   return mrb_int_value(mrb, (mrb_int)slots * TV_RECORD_SIZE);
 }
 
@@ -609,6 +645,7 @@ tv_m_discard(mrb_state *mrb, mrb_value self)
   mrb_int bytes = (mrb_int)tv_.used * TV_RECORD_SIZE;
 
   tv_reset_ring();
+  tv_release_ring();
   return mrb_int_value(mrb, bytes);
 }
 
@@ -626,7 +663,7 @@ tv_m_stats(mrb_state *mrb, mrb_value self)
   mrb_int tasks = 0;
   int i = 0;
 
-  while (i < TRACEVIEWER_MAX_TASKS) {
+  while (tv_.tasks && i < TRACEVIEWER_MAX_TASKS) {
     if (tv_.tasks[i].task) tasks++;
     i++;
   }
@@ -634,6 +671,7 @@ tv_m_stats(mrb_state *mrb, mrb_value self)
   tv_hash_set(mrb, h, "dropped", (mrb_int)tv_.dropped_total);
   tv_hash_set(mrb, h, "buffered", (mrb_int)tv_.used * TV_RECORD_SIZE);
   tv_hash_set(mrb, h, "ring_size", TRACEVIEWER_RING_SIZE);
+  tv_hash_set(mrb, h, "ring_allocated", tv_.ring ? TRACEVIEWER_RING_SIZE : 0);
   tv_hash_set(mrb, h, "tasks", tasks);
   tv_hash_set(mrb, h, "flushes", (mrb_int)tv_.flushes);
   return h;
@@ -669,6 +707,8 @@ mrb_picoruby_traceviewer_gem_init(mrb_state *mrb)
   mrb_define_const(mrb, m, "RING_SIZE", mrb_int_value(mrb, TRACEVIEWER_RING_SIZE));
   mrb_define_const(mrb, m, "MAX_TASKS", mrb_int_value(mrb, TRACEVIEWER_MAX_TASKS));
 
+  free(tv_.tasks);
+  free(tv_.ring);
   memset(&tv_, 0, sizeof(tv_));
   tv_.flusher_obj = mrb_nil_value();
   tv_.flush_proc = mrb_nil_value();
@@ -681,9 +721,17 @@ mrb_picoruby_traceviewer_gem_init(mrb_state *mrb)
   mrb_task_set_trace_hook(mrb, tv_trace_hook, NULL);
   picorb_scheduler_service_add(mrb, tv_service, NULL);
 
-  /* Always on: recording starts with the VM */
-  tv_.enabled = TRUE;
-  tv_emit(traceviewer_hal_now_us(), TV_ID_NONE, TV_REC_MARK, TV_MARK_START, NULL, 0);
+#if TRACEVIEWER_AUTO_START
+  /* Recording starts with the VM. Without the memory for it the VM still
+     boots; TraceViewer.start then raises. */
+  if (tv_alloc_buffers()) {
+    tv_.enabled = TRUE;
+    tv_emit(traceviewer_hal_now_us(), TV_ID_NONE, TV_REC_MARK, TV_MARK_START, NULL, 0);
+  }
+  else {
+    tv_release_ring();
+  }
+#endif
 }
 
 void
@@ -697,4 +745,8 @@ mrb_picoruby_traceviewer_gem_final(mrb_state *mrb)
   tv_.flusher_obj = mrb_nil_value();
   tv_.enabled = FALSE;
   tv_.mrb = NULL;
+  tv_reset_ring();
+  tv_release_ring();
+  free(tv_.tasks);
+  tv_.tasks = NULL;
 }
