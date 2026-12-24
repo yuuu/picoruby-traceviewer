@@ -87,7 +87,8 @@ The tool runs on CRuby and on the host `picoruby` alike.
 
 ```ruby
 TraceViewer.enabled?             # => true (recording starts at boot)
-TraceViewer.stop                 # stop recording (a STOP marker is written)
+TraceViewer.stop                 # stop recording (a STOP marker is written) and free the
+                                 # ring buffer once it has been flushed
 TraceViewer.start                # resume recording
 TraceViewer.flush                # write the buffer now; returns bytes written
 TraceViewer.reset                # discard the buffer; the next flush starts the file over
@@ -101,8 +102,8 @@ TraceViewer.flush_interval_ms = 1000  # how often the buffer is flushed
 TraceViewer.flush_priority = 128      # priority of the flusher task
 
 TraceViewer.stats
-# => {recorded: 1234, dropped: 0, buffered: 512, ring_size: 8192, tasks: 5,
-#     flushes: 12, written: 9876, file_size: 9908, file_dropped: 0,
+# => {recorded: 1234, dropped: 0, buffered: 512, ring_size: 8192,
+#     ring_allocated: 8192, tasks: 5, flushes: 12, written: 9876, file_size: 9908, file_dropped: 0,
 #     rotations: 0, path: "/home/trace.bin"}
 TraceViewer.last_error           # exception from the last failed write, if any
 ```
@@ -177,6 +178,25 @@ keep `flush_priority` at or above the priority of busy tasks.
 |---|---|---|
 | `TRACEVIEWER_RING_SIZE` | 8192 | RAM ring buffer in bytes (multiple of 8) |
 | `TRACEVIEWER_MAX_TASKS` | 32 | tasks that can hold an id at the same time; extra tasks are recorded under id 0xFFFF |
+| `TRACEVIEWER_AUTO_START` | 1 | 1: recording starts at boot. 0: it starts at `TraceViewer.start` |
+
+### RAM use
+
+The ring buffer (`TRACEVIEWER_RING_SIZE`) and the task table (about 1.4 KB on a
+32-bit target) come from the C heap (on ESP32 the ESP-IDF heap), not from the VM heap.
+
+- They are allocated when recording first starts. With the default
+  `TRACEVIEWER_AUTO_START=1` that is at boot.
+- After `TraceViewer.stop` the ring buffer is freed as soon as the buffered
+  events are written, or at once by `TraceViewer.reset`, which discards them.
+  Without a path to write to, the events and the buffer stay in RAM until one of
+  the two happens. The task table is kept, so that tasks keep their ids over a
+  stop and start.
+- `TraceViewer.start` allocates the ring buffer again, and raises
+  `RuntimeError` when there is no memory for it.
+
+To have the gem in a firmware at almost no RAM cost until it is needed, build
+it with `conf.cc.defines << 'TRACEVIEWER_AUTO_START=0'`.
 
 ## How it hooks into mruby-task
 

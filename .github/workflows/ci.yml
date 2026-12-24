@@ -41,9 +41,10 @@ jobs:
             mrbgems/picoruby-mruby/lib/mruby \
             mrbgems/picoruby-machine/lib/estalloc \
             mrbgems/picoruby-regexp_light/lib/regex_light
+          # prism: a submodule of these two in the pinned commit, vendored since.
+          # Without a path, this does nothing where there is no submodule.
           git -C mrbgems/mruby-compiler submodule update --init --depth 1
-          git -C mrbgems/picoruby-mruby/lib/mruby submodule update --init --depth 1 \
-            mrbgems/mruby-compiler/lib/prism
+          git -C mrbgems/picoruby-mruby/lib/mruby submodule update --init --depth 1
 
       - name: Install OpenSSL headers
         run: sudo apt-get update && sudo apt-get install -y libssl-dev

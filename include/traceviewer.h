@@ -79,6 +79,12 @@ extern "C" {
 #define TRACEVIEWER_MAX_TASKS 32
 #endif
 
+/* 1: recording starts with the VM. 0: it starts at TraceViewer.start, and no
+   buffer is allocated before that */
+#ifndef TRACEVIEWER_AUTO_START
+#define TRACEVIEWER_AUTO_START 1
+#endif
+
 /*
  * Port layer (ports/<platform>/traceviewer.c)
  *
